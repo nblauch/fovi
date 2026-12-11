@@ -11,7 +11,7 @@ from torch.nn import functional as F
 
 from ..sensing.coords import SamplingCoords
 from .knn import KNNPoolingLayer
-from .modal import modal_pool
+from .modal import modal_fusable, modal_pool
 
 POLAR_GRID_STYLES = ("logpolar_as_grid",)
 
@@ -185,12 +185,13 @@ class GridPoolingLayer(nn.Module):
         pooling keeps the original spatial weights. Uint8 values retain their dtype with ties-to-even rounding.
 
         CUDA float32/float16/uint8 average and max inference fuse gathering, masking,
-        normalization and conversion.
+        normalization and conversion. Modal pooling fuses its vote for CUDA inference
+        (see :func:`~fovi.arch.modal.modal_pool`).
         CPU, other dtypes/modes, autograd and torch.compile use Torch. The fused path needs no full-resolution
         float or layout copy. Warm up before CUDA graph capture, as for the other native samplers.
         """
         if self.mode == "modal":
-            self._last_backend = "modal"
+            self._last_backend = "warp_modal" if modal_fusable(values) else "modal"
             return modal_pool(values, self.neighbor_table, visible)
         if values.ndim != 3 or values.shape[-1] != len(self.in_coords):
             raise ValueError("Grid pooling values must have shape (B, C, N_high)")

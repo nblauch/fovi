@@ -7,7 +7,7 @@ instance segmentation, which arithmetic pooling would mix into labels no object 
 
 import torch
 
-__all__ = ["modal_pool"]
+__all__ = ["modal_fusable", "modal_pool"]
 
 # Upper bound on ``batch * outputs * k`` elements per chunk. Each chunk holds about
 # ten int64 tensors of this size, so peak scratch memory stays near 300 MB.
@@ -28,7 +28,9 @@ def modal_pool(values: torch.Tensor, neighbors: torch.Tensor, visible: torch.Ten
     neighbor order. Excluded neighbors (the table's pad token, ``N_in``) and,
     if given, inputs the image does not see do not vote. Outputs without a voting
     neighbor are zero. The vote runs on the device without a host
-    synchronization, in chunks that bound its scratch memory.
+    synchronization. CUDA inference on values of 1, 2, 4 or 8 bytes runs one
+    Warp kernel that reads strided views in place and writes only the pooled
+    result; other inputs vote in Torch, in chunks that bound its scratch memory.
 
     Args:
         values: ``(B, C, N_in)`` values of any dtype.
@@ -43,6 +45,10 @@ def modal_pool(values: torch.Tensor, neighbors: torch.Tensor, visible: torch.Ten
     k, num_outputs = neighbors.shape
     if visible is not None and tuple(visible.shape) != (batch, num_inputs):
         raise ValueError(f"visible must have shape {(batch, num_inputs)}, got {tuple(visible.shape)}")
+    if modal_fusable(values):
+        from .modal_warp import pool_forward
+
+        return pool_forward(values, neighbors, visible)
     # (B, N_in, C) with unit channel stride, which the byte view of the keys needs; with one
     # channel, ``contiguous()`` would keep the transposed view's stride.
     samples = torch.empty((batch, num_inputs, channels), dtype=values.dtype, device=values.device)
@@ -75,6 +81,15 @@ def modal_pool(values: torch.Tensor, neighbors: torch.Tensor, visible: torch.Ten
     if copy_dtype is not None:
         pooled = pooled.view(values.dtype)
     return pooled.transpose(1, 2)
+
+
+def modal_fusable(values: torch.Tensor) -> bool:
+    """Whether :func:`modal_pool` votes over these values in its fused CUDA kernel."""
+    if not values.is_cuda:
+        return False
+    from .modal_warp import fusable
+
+    return fusable(values)
 
 
 def _equality_keys(values: torch.Tensor) -> torch.Tensor:
