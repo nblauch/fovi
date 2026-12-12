@@ -4,7 +4,12 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from transformers import AutoImageProcessor, AutoModel, AutoConfig
-from transformers.models.dinov3_vit.modeling_dinov3_vit import DINOv3ViTRopePositionEmbedding
+try:
+    from transformers.models.dinov3_vit.modeling_dinov3_vit import DINOv3ViTRotaryEmbedding
+except ImportError:  # transformers < 5.26 names the same module DINOv3ViTRopePositionEmbedding.
+    from transformers.models.dinov3_vit.modeling_dinov3_vit import (
+        DINOv3ViTRopePositionEmbedding as DINOv3ViTRotaryEmbedding,
+    )
 import os
 from omegaconf import open_dict
 
@@ -67,7 +72,7 @@ def configure_dinov3_positions(
         'radius_norm': sensor_coords.radius_norm,
     }
     device = model.embeddings.patch_embeddings.weight.device
-    native_rope = DINOv3ViTRopePositionEmbedding(model.config).to(device)
+    native_rope = DINOv3ViTRotaryEmbedding(model.config).to(device)
     native_rope.inv_freq.copy_(model.rope_embeddings.inv_freq)
     native_rope.train(model.training)
     if space == 'cortical':
