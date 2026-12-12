@@ -20,44 +20,16 @@ git status --short
 
 ## 2.7.1
 
-Version 2.7.1 fuses modal pooling for CUDA inference and lets fovi's fused
-pooling run first inside CUDA graph capture.
-
-### Fused modal pooling for CUDA inference
-
-`modal_pool`, and so `mode="modal"` in `GridPoolingLayer` and `KNNPoolingLayer`,
-votes in one Warp kernel for CUDA inputs at inference with up to 16 neighbors per
-output and elements of 1, 2, 4 or 8 bytes, compared bitwise: bool, every integer
-width signed or unsigned, and every float and complex type of those widths. The
-kernel reads strided `(B, C, N)` views of HWC label storage in place and writes
-only the pooled result, without the sort, key and chunk temporaries of the Torch
-vote. Results are bitwise identical: the same value wins, ties go to the earliest
-first occurrence in neighbor order, and excluded, unseen and empty neighborhoods
-behave as before. Both layers report `last_backend == "warp_modal"` for the fused
-vote and `"modal"` for the Torch one.
-
-On 1,024 strided RGBA label views of 256x256 images pooled to 128x128 with four
-neighbors, voting takes 1.3 ms instead of 164 ms (1.0 ms for int32 IDs), and
-PyTorch's allocations stay at the 64 MiB result instead of growing by 1.3 GiB.
-With sixteen neighbors, 256 views of 512x512 images take 3.2 ms instead of 62 ms.
-Larger neighborhoods keep the Torch vote, which sorts them and from about 25
-neighbors outpaces the kernel's pairwise comparisons. CPU inputs, 16-byte elements, autograd (including
-forward-mode AD), `torch.func` transforms, tracing and `torch.compile` keep the
-Torch vote. Reproduce the measurements with `benchmarks/benchmark_modal_pooling.py`.
-
-The fused vote, like fused grid pooling, reads one image of at most 2 GiB, the
-limit of Warp's 32-bit strides; a larger image raises `ValueError` instead of
-being misread. Batches may exceed it.
-
-### CUDA graph capture
-
-Loading a Warp or CuPy kernel inside CUDA graph capture fails, so in 2.7.0 a
-capture that reached fused grid pooling (`mode="avg"` or `"max"`) first raised,
-and one that reached the CuPy KNN pooling first could crash the process. Fused
-grid, modal and KNN pooling now record their Torch path in that case and warn
-once; call the layer once with the same dtype and shapes before capturing to
-record the fused kernel. The samplers and KNN convolution already captured on
-their first call.
+- **Fused modal pooling.** On CUDA at inference, `mode="modal"` pooling votes in
+  one Warp kernel for up to 16 neighbors and 1-, 2-, 4- or 8-byte elements, with
+  bitwise-identical results. Pooling 1,024 RGBA label maps from 256x256 to
+  128x128 takes 1.3 ms instead of 164 ms, without the Torch vote's 1.3 GiB of
+  scratch (`benchmarks/benchmark_modal_pooling.py`). Other inputs use the Torch vote.
+- **CUDA graph capture.** Fused grid, modal and KNN pooling no longer fail when
+  their first call is inside a capture: they record the Torch path and warn.
+  Call the layer once before capturing to record the fused kernel.
+- **Large images.** Fused pooling raises `ValueError` for a single image over
+  2 GiB instead of misreading it.
 
 ## 2.7.0
 
