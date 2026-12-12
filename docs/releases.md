@@ -30,6 +30,8 @@ git status --short
   Call the layer once before capturing to record the fused kernel.
 - **Large images.** Fused pooling raises `ValueError` for a single image over
   2 GiB instead of misreading it.
+- **transformers 5.26.** fovi's DINOv3 models import again with transformers
+  5.26 and later, which renamed the RoPE module.
 
 ## 2.7.0
 
