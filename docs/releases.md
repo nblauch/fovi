@@ -18,6 +18,19 @@ git rev-parse HEAD
 git status --short
 ```
 
+## 2.7.1
+
+- **Fused modal pooling.** On CUDA at inference, `mode="modal"` pooling votes in
+  one Warp kernel for up to 16 neighbors and 1-, 2-, 4- or 8-byte elements, with
+  bitwise-identical results. Pooling 1,024 RGBA label maps from 256x256 to
+  128x128 takes 1.3 ms instead of 164 ms, without the Torch vote's 1.3 GiB of
+  scratch (`benchmarks/benchmark_modal_pooling.py`). Other inputs use the Torch vote.
+- **CUDA graph capture.** Fused grid, modal and KNN pooling no longer fail when
+  their first call is inside a capture: they record the Torch path and warn.
+  Call the layer once before capturing to record the fused kernel.
+- **Large images.** Fused pooling raises `ValueError` for a single image over
+  2 GiB instead of misreading it.
+
 ## 2.7.0
 
 Version 2.7.0 makes KNN neighbor tables independent of the device, adds modal

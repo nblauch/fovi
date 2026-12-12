@@ -10,8 +10,9 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..sensing.coords import SamplingCoords
+from ._fused import capture_ready, inference_tensor
 from .knn import KNNPoolingLayer
-from .modal import modal_pool
+from .modal import modal_vote
 
 POLAR_GRID_STYLES = ("logpolar_as_grid",)
 
@@ -185,13 +186,17 @@ class GridPoolingLayer(nn.Module):
         pooling keeps the original spatial weights. Uint8 values retain their dtype with ties-to-even rounding.
 
         CUDA float32/float16/uint8 average and max inference fuse gathering, masking,
-        normalization and conversion.
+        normalization and conversion. Modal pooling fuses its vote for CUDA inference
+        (see :func:`~fovi.arch.modal.modal_pool`).
         CPU, other dtypes/modes, autograd and torch.compile use Torch. The fused path needs no full-resolution
-        float or layout copy. Warm up before CUDA graph capture, as for the other native samplers.
+        float or layout copy. Call the layer once before CUDA graph capture to record the fused kernel; a capture
+        that would load it first records the Torch path and warns.
         """
         if self.mode == "modal":
-            self._last_backend = "modal"
-            return modal_pool(values, self.neighbor_table, visible)
+            if values.ndim != 3 or values.shape[-1] != len(self.in_coords):
+                raise ValueError("Grid pooling values must have shape (B, C, N_high)")
+            pooled, self._last_backend = modal_vote(values, self.neighbor_table, visible)
+            return pooled
         if values.ndim != 3 or values.shape[-1] != len(self.in_coords):
             raise ValueError("Grid pooling values must have shape (B, C, N_high)")
         if values.device != self.input_mask.device:
@@ -205,20 +210,16 @@ class GridPoolingLayer(nn.Module):
                 "Grid pooling visibility must be boolean (B, N_high) on the values' device"
             )
         if (
-            values.is_cuda
-            and self.mode in ("avg", "max")
+            self.mode in ("avg", "max")
             and values.dtype in (torch.uint8, torch.float16, torch.float32)
-            and not torch.compiler.is_compiling()
-            and not (torch.is_grad_enabled() and values.requires_grad)
-            # Warp has no Torch transform rules and cannot unwrap BatchedTensors.
-            and not torch._C._are_functorch_transforms_active()
-            and torch.autograd.forward_ad.unpack_dual(values).tangent is None
+            and inference_tensor(values)
         ):
-            from .grid_pool_warp import pool_forward
+            from .grid_pool_warp import kernel_key, pool_forward
 
-            result = pool_forward(values, self.neighbor_table, visible, self.mode)
-            self._last_backend = "warp_grid2d"
-            return result
+            if capture_ready(kernel_key(values, self.mode), "grid pooling"):
+                result = pool_forward(values, self.neighbor_table, visible, self.mode)
+                self._last_backend = "warp_grid2d"
+                return result
         self._last_backend = "torch_grid2d"
         # Keep visibility sums and coverage in float32 until after division: a finite
         # half-precision mean can have a raw sum outside the input dtype's range.

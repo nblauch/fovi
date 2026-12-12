@@ -7,7 +7,7 @@ instance segmentation, which arithmetic pooling would mix into labels no object 
 
 import torch
 
-__all__ = ["modal_pool"]
+__all__ = ["modal_pool", "modal_vote"]
 
 # Upper bound on ``batch * outputs * k`` elements per chunk. Each chunk holds about
 # ten int64 tensors of this size, so peak scratch memory stays near 300 MB.
@@ -28,7 +28,12 @@ def modal_pool(values: torch.Tensor, neighbors: torch.Tensor, visible: torch.Ten
     neighbor order. Excluded neighbors (the table's pad token, ``N_in``) and,
     if given, inputs the image does not see do not vote. Outputs without a voting
     neighbor are zero. The vote runs on the device without a host
-    synchronization, in chunks that bound its scratch memory.
+    synchronization. CUDA inference with up to 16 neighbors per output, on
+    values of 1, 2, 4 or 8 bytes, runs one Warp kernel that reads strided views
+    in place and writes only the pooled result; it reads one image of at most
+    2 GiB. Other inputs vote in Torch, in chunks that bound its scratch memory.
+    Call it once before CUDA graph capture to record the fused kernel; a capture
+    that would load it first records the Torch vote and warns.
 
     Args:
         values: ``(B, C, N_in)`` values of any dtype.
@@ -39,10 +44,27 @@ def modal_pool(values: torch.Tensor, neighbors: torch.Tensor, visible: torch.Ten
     Returns:
         ``(B, C, N_out)`` pooled values with the dtype of ``values``.
     """
+    return modal_vote(values, neighbors, visible)[0]
+
+
+def modal_vote(
+    values: torch.Tensor, neighbors: torch.Tensor, visible: torch.Tensor | None = None
+) -> tuple[torch.Tensor, str]:
+    """:func:`modal_pool`, also returning the backend that voted: ``"warp_modal"`` or ``"modal"`` (Torch)."""
     batch, channels, num_inputs = values.shape
     k, num_outputs = neighbors.shape
     if visible is not None and tuple(visible.shape) != (batch, num_inputs):
         raise ValueError(f"visible must have shape {(batch, num_inputs)}, got {tuple(visible.shape)}")
+    if _fusable(values, neighbors):
+        from .modal_warp import pool_forward
+
+        return pool_forward(values, neighbors, visible), "warp_modal"
+    return _torch_vote(values, neighbors, visible), "modal"
+
+
+def _torch_vote(values: torch.Tensor, neighbors: torch.Tensor, visible: torch.Tensor | None) -> torch.Tensor:
+    batch, channels, num_inputs = values.shape
+    k, num_outputs = neighbors.shape
     # (B, N_in, C) with unit channel stride, which the byte view of the keys needs; with one
     # channel, ``contiguous()`` would keep the transposed view's stride.
     samples = torch.empty((batch, num_inputs, channels), dtype=values.dtype, device=values.device)
@@ -75,6 +97,15 @@ def modal_pool(values: torch.Tensor, neighbors: torch.Tensor, visible: torch.Ten
     if copy_dtype is not None:
         pooled = pooled.view(values.dtype)
     return pooled.transpose(1, 2)
+
+
+def _fusable(values: torch.Tensor, neighbors: torch.Tensor) -> bool:
+    """Whether the fused CUDA kernel votes over ``values``."""
+    if not values.is_cuda:
+        return False
+    from .modal_warp import fusable
+
+    return fusable(values, neighbors)
 
 
 def _equality_keys(values: torch.Tensor) -> torch.Tensor:
