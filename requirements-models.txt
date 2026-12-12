@@ -9,4 +9,4 @@ omegaconf
 plum-dispatch
 timm
 torch>=2.5
-transformers>=4.57.6
+transformers>=4.57.6,<5.26
