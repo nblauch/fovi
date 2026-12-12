@@ -8,6 +8,9 @@ from fovi.models import dinov3
 from fovi.models.knnvit import FoviDinoV3RoPE
 from omegaconf import OmegaConf
 from transformers import DINOv3ViTConfig, DINOv3ViTModel
+from transformers.models.dinov3_vit.modeling_dinov3_vit import (
+    DINOv3ViTRopePositionEmbedding,
+)
 
 
 @pytest.mark.parametrize(
@@ -76,7 +79,7 @@ def test_builder_selects_positions_from_sensor_layout(
     )
     model = dinov3.build_fovi_dinov3(cfg, device="cpu").eval()
     if style.endswith("_as_grid"):
-        assert isinstance(model.rope_embeddings, dinov3.DINOv3ViTRotaryEmbedding)
+        assert isinstance(model.rope_embeddings, DINOv3ViTRopePositionEmbedding)
         inputs = torch.randn(2, 3, 32, 32)
         with torch.no_grad():
             for actual, expected in zip(
