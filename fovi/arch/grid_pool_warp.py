@@ -7,6 +7,8 @@ from functools import cache
 import torch
 import warp as wp
 
+from ._fused import check_image_size, mark_loaded
+
 
 @cache
 def _stream(device: torch.device, handle: int) -> wp.Stream:
@@ -68,6 +70,7 @@ def pool_forward(
     mode: str,
 ) -> torch.Tensor:
     """Pool eligible ``(B, C, N)`` CUDA storage; the public layer handles dispatch and validation."""
+    check_image_size(values, "grid pooling")
     stream = _stream(
         values.device, torch.cuda.current_stream(values.device).cuda_stream
     )
@@ -90,4 +93,10 @@ def pool_forward(
         device=str(values.device),
         stream=stream,
     )
+    mark_loaded(kernel_key(values, mode))
     return result
+
+
+def kernel_key(values: torch.Tensor, mode: str) -> tuple:
+    """The fused kernel that pools ``values`` in ``mode``, on their device."""
+    return ("grid", mode, values.dtype, values.device)

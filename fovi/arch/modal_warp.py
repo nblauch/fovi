@@ -7,10 +7,14 @@ from functools import cache
 import torch
 import warp as wp
 
+from ._fused import capture_ready, check_image_size, inference_tensor, mark_loaded
 from .grid_pool_warp import _stream
 
 # Values are compared and copied as same-width signed integers, so every dtype votes bitwise.
 _BITS = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+MAX_NEIGHBORS = 16
+"""Larger neighborhoods vote in Torch: the kernel compares every pair of neighbors, which outgrows sorting them."""
 
 
 @cache
@@ -31,7 +35,8 @@ def _kernel(dtype: torch.dtype):
         for slot in range(neighbors.shape[0]):
             source = neighbors[slot, output]
             votes = int(0)  # noqa: UP018, RUF046 - Warp dynamic loop variable
-            if source < num_inputs:
+            # Indices outside [0, N_in) are excluded: N_in is the pad token, and nothing outside is read.
+            if source >= 0 and source < num_inputs:
                 if visible:
                     if visible[env, source]:
                         votes = 1
@@ -41,7 +46,7 @@ def _kernel(dtype: torch.dtype):
             other_slot = int(0)  # noqa: UP018, RUF046 - Warp dynamic loop variable
             while votes > 0 and other_slot < neighbors.shape[0]:
                 other = neighbors[other_slot, output]
-                voter = other < num_inputs and other_slot != slot
+                voter = other >= 0 and other < num_inputs and other_slot != slot
                 if voter:
                     if visible:
                         voter = visible[env, other]
@@ -50,6 +55,7 @@ def _kernel(dtype: torch.dtype):
                     for channel in range(samples.shape[1]):
                         if samples[env, channel, source] != samples[env, channel, other]:
                             same = False
+                            break
                     if same:
                         if other_slot < slot:
                             votes = 0
@@ -69,21 +75,25 @@ def _kernel(dtype: torch.dtype):
     return pool
 
 
-def fusable(values: torch.Tensor) -> bool:
-    """Whether :func:`pool_forward` can pool these values: CUDA inference on 1-, 2-, 4- or 8-byte elements."""
+def kernel_key(values: torch.Tensor) -> tuple:
+    """The fused kernel that votes over ``values``, on their device."""
+    return ("modal", _BITS[values.element_size()], values.device)
+
+
+def fusable(values: torch.Tensor, neighbors: torch.Tensor) -> bool:
+    """Whether :func:`pool_forward` votes over these values: CUDA inference on 1-, 2-, 4- or 8-byte elements with at
+    most :data:`MAX_NEIGHBORS` neighbors per output, outside a graph capture that would first load the kernel."""
     return (
-        values.is_cuda
-        and values.element_size() in _BITS
-        and not torch.compiler.is_compiling()
-        and not (torch.is_grad_enabled() and values.requires_grad)
-        # Warp has no Torch transform rules and cannot unwrap BatchedTensors.
-        and not torch._C._are_functorch_transforms_active()
-        and torch.autograd.forward_ad.unpack_dual(values).tangent is None
+        values.element_size() in _BITS
+        and neighbors.shape[0] <= MAX_NEIGHBORS
+        and inference_tensor(values)
+        and capture_ready(kernel_key(values), "modal pooling")
     )
 
 
 def pool_forward(values: torch.Tensor, neighbors: torch.Tensor, visible: torch.Tensor | None) -> torch.Tensor:
     """Modal-pool eligible ``(B, C, N_in)`` CUDA storage; :func:`~fovi.arch.modal.modal_pool` validates and dispatches."""
+    check_image_size(values, "modal pooling")
     bits = _BITS[values.element_size()]
     # A same-width view keeps the strides, so strided views of HWC storage are read in place.
     samples = values if values.dtype == bits else values.view(bits)
@@ -102,4 +112,5 @@ def pool_forward(values: torch.Tensor, neighbors: torch.Tensor, visible: torch.T
         device=str(values.device),
         stream=stream,
     )
+    mark_loaded(kernel_key(values))
     return result if values.dtype == bits else result.view(values.dtype)

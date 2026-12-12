@@ -45,6 +45,7 @@ from dataclasses import dataclass
 
 import torch  # noqa: F401  (must precede cupy; see NVRTC note in fovi.arch.knn_cuda)
 
+from ._fused import warn_cold_capture
 from .knn_cuda import cuda_include_options, _launch, _ptr  # imports torch, then cupy
 
 import cupy as cp
@@ -674,6 +675,9 @@ def optimized_pool_forward(layer, x):
     nin = int(getattr(layer, "knn_pad_token_val", layer.in_coords.shape[0]))
     if x.shape[2] != nin or x.shape[0] * x.shape[1] == 0:
         return None
+    if torch.cuda.is_current_stream_capturing() and not _capture_ready(layer, x, _MODE_ID[mode]):
+        warn_cold_capture(("knn", mode, x.dtype, x.device), "KNN pooling")
+        return None
     try:
         meta = ensure_pool_metadata(layer, x.device)
     except ValueError:  # index table outside the packing envelope (K > 255, huge Nout)
@@ -681,3 +685,29 @@ def optimized_pool_forward(layer, x):
     if not envelope_ok(meta, x.element_size(), x.device):
         return None
     return KNNPoolFunction.apply(x, meta, mode, _needs_aux(x, mode))
+
+
+def _capture_ready(layer, x, mode_id):
+    """Whether CUDA graph capture can record this pooling call.
+
+    Building metadata, compiling a kernel and the first-use canaries synchronize with the
+    host or load modules, which capture forbids, so an earlier uncaptured call with the same
+    shape must have done them for every kernel this call (and its backward) launches.
+    """
+    meta = getattr(layer, "_knn_pool_cuda_meta", None)
+    if meta is None or meta.device != x.device:
+        return False
+    device_index = x.device.index
+    _, limit = _device_info(device_index)
+    rows = x.shape[0] * x.shape[1]
+    esize = x.element_size()
+    kinds = [("forward", _FWD_VALIDATED, _fwd_smem)]
+    if torch.is_grad_enabled() and x.requires_grad:
+        kinds.append(("backward", _BWD_VALIDATED, _bwd_smem))
+    for kind, validated, smem_of in kinds:
+        rs = _pick_rs(rows, lambda r, smem_of=smem_of: smem_of(meta, esize, r, mode_id), limit, device_index)
+        if (device_index, x.dtype, mode_id) not in validated:
+            return False
+        if (device_index, x.dtype, mode_id, rs, kind) not in _KERNEL_CACHE:
+            return False
+    return True

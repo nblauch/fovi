@@ -57,11 +57,7 @@ def main() -> None:
     visible = torch.rand((args.batch, len(high)), device="cuda", generator=generator) > 0.1
 
     def torch_vote() -> torch.Tensor:
-        fusable, modal.modal_fusable = modal.modal_fusable, lambda _: False
-        try:
-            return pool(values, visible)
-        finally:
-            modal.modal_fusable = fusable
+        return modal._torch_vote(values, pool.neighbor_table, visible)
 
     expected = torch_vote()
     actual = pool(values, visible)

@@ -11,7 +11,7 @@ from ..sensing.coords import WARPED_CARTESIAN_STYLES, SamplingCoords, auto_match
 from ..sensing.mesh_geodesic import distances_from_first_vertex
 from ..utils import normalize, add_to_all
 from .knn_optimization import VALID_BACKENDS, clear_cache, optimized_forward
-from .modal import modal_fusable, modal_pool
+from .modal import modal_vote
 
 # Lazy handle for the optional fused pooling backend (requires cupy); resolved on
 # first CUDA pooling forward, None-cached if unavailable so we never retry the import.
@@ -578,8 +578,10 @@ class KNNPoolingLayer(nn.Module, KNNBaseLayer):
         """
         if self.mode == 'modal':
             # The neighbor table is nearest first, so ties go to the nearest neighbor.
-            self._last_knn_pool_backend = 'warp_modal' if modal_fusable(X_l) else 'modal'
-            return modal_pool(X_l, self.knn_indices_pad_token, visible)
+            if X_l.ndim != 3 or X_l.shape[-1] != self.knn_pad_token_val:
+                raise ValueError(f"modal pooling values must have shape (B, C, {self.knn_pad_token_val})")
+            pooled, self._last_knn_pool_backend = modal_vote(X_l, self.knn_indices_pad_token, visible)
+            return pooled
         if visible is not None:
             raise ValueError("visible is supported only by modal pooling")
         # Optimized fused gather+reduce backend; returns None on ineligible
