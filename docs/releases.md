@@ -18,6 +18,26 @@ git rev-parse HEAD
 git status --short
 ```
 
+## 2.7.2
+
+- **Pooled samples at the image border.** `PoolingGridSampler` (and
+  `RetinalTransform(sampler="pooling" | "gaussian_pooling")`) pools only the
+  high-resolution samples that read the source image. Before, samples outside
+  the image or a calibrated camera's domain entered `avg` and `gaussian` pools
+  as zeros, so outputs straddling the border were darkened, by half where half
+  their samples were off the image; `max` pools of negative images returned
+  those zeros. An output with no sample on the image is still zero, `sum` and
+  `modal` are unchanged, and outputs wholly on the image are unchanged: on the
+  fused CUDA path bit for bit, and on the Torch 2D path to within float rounding
+  where a retinal mask cuts the window. The lit region reaches up to half an
+  output sample further, since an output whose center is just off the image now
+  takes the value of its samples that are on it.
+- **Cost.** The sampler now computes sample visibility in every pool mode, as
+  it did for `modal`. For a 64x64 retina pooled from 128x128 samples of a
+  640x480 calibrated fisheye image, one call replayed from a CUDA graph goes
+  from 0.02 ms to 0.08 ms (2D pooling) and from 0.04 ms to 0.11 ms (KNN) on an
+  RTX PRO 6000; on CPU from 0.6 ms to 1.1 ms.
+
 ## 2.7.1
 
 - **Fused modal pooling.** On CUDA at inference, `mode="modal"` pooling votes in
