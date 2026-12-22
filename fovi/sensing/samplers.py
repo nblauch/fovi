@@ -899,21 +899,25 @@ class PoolingGridSampler(BaseGridSampler):
 
         An output none of whose photoreceptors read the image is zero.
         """
-        if self.pool_mode == 'modal' or isinstance(self.pooler, GridPoolingLayer):
+        mode = self.pooler.mode
+        if mode == 'modal' or isinstance(self.pooler, GridPoolingLayer):
             return self.pooler(samples, visible=visible)
-        if self.pool_mode == 'sum':
+        if mode == 'sum':
             # The unseen photoreceptors already read zero.
             return self.pooler(samples)
-        # KNN arithmetic pooling takes no visibility: pool it beside the samples, so that
-        # dividing the two leaves each mean over the visible neighbors alone.
+        # KNN arithmetic pooling takes no visibility: fill the unseen photoreceptors with the
+        # reduction's identity, and pool the visibility beside the samples.
         seen = visible[:, None, :]
-        masked = torch.where(seen, samples, -torch.inf) if self.pool_mode == 'max' else samples
-        pooled = self.pooler(torch.cat((masked, seen.to(samples.dtype)), dim=1))
         channels = samples.shape[1]
-        result, coverage = pooled[:, :channels], pooled[:, channels:]
-        if self.pool_mode != 'max':
-            result = result / coverage.clamp_min(torch.finfo(samples.dtype).tiny)
-        return torch.where(coverage > 0, result, 0)
+        if mode == 'max':
+            pooled = self.pooler(torch.cat((torch.where(seen, samples, -torch.inf), seen.to(samples.dtype)), dim=1))
+            return torch.where(pooled[:, channels:] > 0, pooled[:, :channels], 0)
+        if mode in ('avg', 'gaussian'):
+            # Dividing by the pooled visibility leaves the mean over the visible neighbors.
+            pooled = self.pooler(torch.cat((torch.where(seen, samples, 0), seen.to(samples.dtype)), dim=1))
+            coverage = pooled[:, channels:]
+            return pooled[:, :channels] / torch.where(coverage > 0, coverage, 1)
+        raise ValueError(f"Unsupported pool mode {mode!r}")
 
     def all_coords(self, device=None):
         """

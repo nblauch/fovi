@@ -70,12 +70,17 @@ def test_calibrated_samples_off_the_image_do_not_darken_the_pool(
     torch.testing.assert_close(pooled[lit], torch.full_like(pooled[lit], LEVEL))
 
 
-@pytest.mark.parametrize("style", STYLES)
+@pytest.mark.parametrize("style", [*STYLES, "isotropic", "logpolar"])
 @pytest.mark.parametrize("mode", ["avg", "gaussian"])
-def test_planar_samples_off_the_image_do_not_darken_the_pool(style: str, mode: str) -> None:
+# A gaze on the image's edge puts on-axis samples exactly on it, where the sampler's rounding
+# and the visibility mask's can disagree about a sample.
+@pytest.mark.parametrize("gaze", [(0.5, 0.9), (0.0, 0.5), (0.5, 0.0)])
+def test_planar_samples_off_the_image_do_not_darken_the_pool(
+    style: str, mode: str, gaze: tuple[float, float]
+) -> None:
     sampler = planar_sampler(mode, style)
     image = torch.full((1, 3, 64, 64), LEVEL)
-    fixation = torch.tensor([[0.5, 0.9]])
+    fixation = torch.tensor([gaze])
 
     pooled = sampler(image, fixation, fixation_size=32)
 

@@ -26,17 +26,20 @@ git status --short
   the image or a calibrated camera's domain entered `avg` and `gaussian` pools
   as zeros, so outputs straddling the border were darkened, by half where half
   their samples were off the image; `max` pools of negative images returned
-  those zeros. An output with no sample on the image is still zero, `sum` and
-  `modal` are unchanged, and outputs wholly on the image are unchanged: on the
-  fused CUDA path bit for bit, and on the Torch 2D path to within float rounding
-  where a retinal mask cuts the window. The lit region reaches up to half an
-  output sample further, since an output whose center is just off the image now
-  takes the value of its samples that are on it.
+  those zeros. The same outputs are non-zero as before; those at the border now
+  read the mean of their samples that are on the image. An output with no
+  sample on the image is still zero, and `sum` and `modal` are unchanged.
+  Outputs wholly on the image are unchanged: bit for bit on the fused CUDA path
+  and with KNN `avg`, `max` and `sum`, and to within float rounding with KNN
+  `gaussian` and, where a retinal mask cuts the window, on the Torch 2D path.
 - **Cost.** The sampler now computes sample visibility in every pool mode, as
   it did for `modal`. For a 64x64 retina pooled from 128x128 samples of a
-  640x480 calibrated fisheye image, one call replayed from a CUDA graph goes
-  from 0.02 ms to 0.08 ms (2D pooling) and from 0.04 ms to 0.11 ms (KNN) on an
-  RTX PRO 6000; on CPU from 0.6 ms to 1.1 ms.
+  640x480 calibrated fisheye image on an RTX PRO 6000, one call replayed from a
+  CUDA graph goes from 0.02 ms to 0.08 ms when the gaze is an explicit
+  `rotation`, and to 0.40 ms when it is a fixation, whose gaze direction
+  visibility solves again in Torch (KNN pooling: from 0.04 ms to 0.11 ms and
+  0.42 ms). On CPU a call goes from 0.6 ms to 1.1 ms with a rotation and from
+  1.0 ms to 1.8 ms with a fixation.
 
 ## 2.7.1
 
