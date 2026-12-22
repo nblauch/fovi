@@ -11,7 +11,7 @@ import torch.nn as nn
 import torchvision.transforms.functional as TF
 from tqdm import tqdm
 
-from ..arch.pooling import build_retinal_pooler
+from ..arch.pooling import GridPoolingLayer, build_retinal_pooler
 from ..utils import add_to_all
 from .coords import WARPED_CARTESIAN_STYLES, SamplingCoords, SamplingCoordsBank, is_cmf_sequence, transform_sampling_grid, xy_to_colrow
 from .projection import (
@@ -781,7 +781,9 @@ class PoolingGridSampler(BaseGridSampler):
             pool_mode: Average or Gaussian weighted pooling, or ``'modal'`` for label
                 maps: each output takes the most common value among the photoreceptors
                 it pools, in the image's dtype (see :func:`~fovi.arch.modal.modal_pool`).
-                Photoreceptors outside the source image do not vote.
+                In every mode, photoreceptors outside the source image (or a calibrated
+                camera's domain) take no part: an output pools those that read the image,
+                and is zero when none does.
             gauss_sigma: Gaussian sigma in normalized neighborhood-distance units.
         """
         super().__init__()
@@ -880,13 +882,10 @@ class PoolingGridSampler(BaseGridSampler):
             ret_samples, self.highres_valid_mask,
             self._all_highres_samples_valid)
         # pool to get the final retinal samples
-        if modal:
-            # Photoreceptors outside the source image read zero; they do not vote.
-            visible = self.input_sampler.sample_visibility(
-                img, fix_loc=fix_loc, fixation_size=fixation_size, rotation=rotation)
-            pooled_samples = self.pooler(ret_samples, visible=visible)
-        else:
-            pooled_samples = self.pooler(ret_samples)
+        # Photoreceptors outside the source image read zero; they take no part in the pool.
+        visible = self.input_sampler.sample_visibility(
+            img, fix_loc=fix_loc, fixation_size=fixation_size, rotation=rotation)
+        pooled_samples = self._pool_visible(ret_samples, visible)
         pooled_samples = self._mask_invalid_samples(
             pooled_samples, self.valid_mask, self._all_samples_valid)
 
@@ -894,6 +893,31 @@ class PoolingGridSampler(BaseGridSampler):
             pooled_samples = pooled_samples.to(self.output_dtype)
 
         return pooled_samples
+
+    def _pool_visible(self, samples: torch.Tensor, visible: torch.Tensor) -> torch.Tensor:
+        """Pool ``(B, C, N_high)`` samples over the ``(B, N_high)`` photoreceptors that read the image.
+
+        An output none of whose photoreceptors read the image is zero.
+        """
+        mode = self.pooler.mode
+        if mode == 'modal' or isinstance(self.pooler, GridPoolingLayer):
+            return self.pooler(samples, visible=visible)
+        if mode == 'sum':
+            # The unseen photoreceptors already read zero.
+            return self.pooler(samples)
+        # KNN arithmetic pooling takes no visibility: fill the unseen photoreceptors with the
+        # reduction's identity, and pool the visibility beside the samples.
+        seen = visible[:, None, :]
+        channels = samples.shape[1]
+        if mode == 'max':
+            pooled = self.pooler(torch.cat((torch.where(seen, samples, -torch.inf), seen.to(samples.dtype)), dim=1))
+            return torch.where(pooled[:, channels:] > 0, pooled[:, :channels], 0)
+        if mode in ('avg', 'gaussian'):
+            # Dividing by the pooled visibility leaves the mean over the visible neighbors.
+            pooled = self.pooler(torch.cat((torch.where(seen, samples, 0), seen.to(samples.dtype)), dim=1))
+            coverage = pooled[:, channels:]
+            return pooled[:, :channels] / torch.where(coverage > 0, coverage, 1)
+        raise ValueError(f"Unsupported pool mode {mode!r}")
 
     def all_coords(self, device=None):
         """

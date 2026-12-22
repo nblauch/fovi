@@ -1,4 +1,4 @@
-"""Calibrated retinal pooling preserves retinal support and camera padding."""
+"""Calibrated retinal pooling preserves retinal support and leaves out camera padding."""
 
 import pytest
 import torch
@@ -67,7 +67,12 @@ def test_spherical_pooling_matches_calibrated_sampling(
         rotation = gaze_rotation(
             torch.tensor([[0.2, -0.3, 1.0], [-0.3, 0.1, 1.0]]), "pan_tilt"
         )
-    expected = sampler.pooler(reference(image, fixation, rotation=rotation).float())
+    visible = reference.sample_visibility(image, fixation, rotation=rotation)
+    # Pooling is linear, so pooling the samples over pooling their visibility is the pool
+    # of the visible samples alone.
+    pooled = sampler.pooler(reference(image, fixation, rotation=rotation).float())
+    coverage = sampler.pooler(visible[:, None].float())
+    expected = torch.where(coverage > 0, pooled / coverage.clamp_min(1e-6), 0)
     actual = sampler(image, fixation, rotation=rotation)
     torch.testing.assert_close(actual, expected)
     assert sampler.camera_model is sampler.input_sampler.camera_model
@@ -94,18 +99,26 @@ def test_retinal_mask_excludes_values_and_normalizes_boundary(
     torch.testing.assert_close(sampled, result)
 
 
-def test_camera_padding_remains_in_average_denominator() -> None:
+def test_camera_padding_is_left_out_of_the_average() -> None:
     sampler = make_sampler("avg")
     image = torch.full((1, 1, 48, 64), 100.0)
     fixation = torch.tensor([[0.5, 0.98]])
     highres = sampler.input_sampler(image, fixation)
+    visible = sampler.input_sampler.sample_visibility(image, fixation)
     indices = sampler.pooler.knn_indices_pad_token
     gathered = torch.nn.functional.pad(highres, (0, 1))[..., indices]
-    counts = (~sampler.pooler.knn_indices_pad_mask).sum(0)
-    expected = gathered.sum(-2) / counts.clamp_min(1)
+    seen = torch.nn.functional.pad(visible.float(), (0, 1))[..., indices].sum(-2)
+    expected = gathered.sum(-2) / seen.clamp_min(1)
     actual = sampler(image, fixation)
     torch.testing.assert_close(actual, expected)
-    assert ((actual > 0) & (actual < 100)).any()
+    counts = (~sampler.pooler.knn_indices_pad_mask).sum(0)
+    partly_seen = (seen > 0) & (seen < counts)
+    assert partly_seen.any()
+    torch.testing.assert_close(
+        actual[:, 0][partly_seen], torch.full_like(actual[:, 0][partly_seen], 100.0)
+    )
+    assert (seen == 0).any()
+    assert torch.count_nonzero(actual[:, 0][seen == 0]) == 0
 
 
 @pytest.mark.parametrize("sampler", ["pooling", "gaussian_pooling"])
